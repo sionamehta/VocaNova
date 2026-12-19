@@ -905,6 +905,7 @@ function coachServer(url){
     try{return JSON.parse(t.slice(i,j+1))}catch(e){throw {code:'invalid_json'}}
   };
   sample.limits=async()=>({tools:true,images:{maxCount:3}});
+  sample.server=true;
   return sample;
 }
 (async()=>{
@@ -1390,12 +1391,28 @@ async function fileToCanvases(file){
 }
 const toBlob=(c,q=0.88)=>new Promise(r=>c.toBlob(r,'image/jpeg',q));
 function cropC(c,y0,y1){const h=Math.round(c.height*(y1-y0));const o=document.createElement('canvas');o.width=c.width;o.height=h;o.getContext('2d').drawImage(c,0,-Math.round(c.height*y0));return o}
-function readPrompt(k,n,acc,lastN){return `You are an expert music engraver reading page ${k+1} of ${n} of a vocal/choral score. The images are: the full page, then its top half, then its bottom half at higher resolution (the halves overlap; don't count overlapping measures twice).
-Transcribe EVERY measure on this page for the VOCAL parts only. Ignore piano/organ/instrument staves.
-${k===0?'This is the first page: also read the title, composer, starting key signature, mode, time signature and tempo.':'Known so far: parts = '+JSON.stringify(acc.parts)+'; previous page ended at measure '+lastN+'; key signature (fifths) '+acc.curF+'; time '+acc.curT+'. Use exactly these part names.'}
+/* Finds a blank horizontal band near the middle of a page (the gap between two systems),
+   so the page can be read as two halves at the same time. Returns the cut as a fraction of the height, or null. */
+function systemGap(c){
+  const w=c.width,h=c.height,x=c.getContext('2d');let d;try{d=x.getImageData(0,0,w,h).data}catch(e){return null}
+  const x0=Math.round(w*0.04),x1=Math.round(w*0.96),lim=Math.max(2,Math.round((x1-x0)*0.003));
+  const blank=new Uint8Array(h);
+  for(let y=0;y<h;y++){let dark=0;for(let i=(y*w+x0)*4,e=(y*w+x1)*4;i<e;i+=8){if(d[i]+d[i+1]+d[i+2]<480&&++dark>lim)break}blank[y]=dark<=lim?1:0}
+  const minRun=Math.max(6,Math.round(h*0.006));let best=null;
+  for(let y=Math.round(h*0.25),end=Math.round(h*0.75);y<end;y++){if(!blank[y])continue;let z=y;while(z<end&&blank[z])z++;
+    if(z-y>=minRun){const mid=(y+z)/2;if(!best||Math.abs(mid-h/2)<Math.abs(best-h/2))best=mid}y=z}
+  return best==null?null:best/h;
+}
+function readPrompt(k,n,part){
+  const imgs=part==='page'?'The images are: the full page, then its top half, then its bottom half at higher resolution (the halves overlap; don\'t count overlapping measures twice). Transcribe EVERY measure on this page'
+    :'The images are: the full page (for context only), then the '+(part==='top'?'TOP':'BOTTOM')+' section of the page at full resolution, cut at the gap between two systems. Transcribe ONLY the measures in that '+part+' section';
+  return `You are an expert music engraver reading page ${k+1} of ${n} of a vocal/choral score. ${imgs}, for the VOCAL parts only. Ignore piano/organ/instrument staves.
+${k===0&&part!=='bottom'?'Also read the title, composer, mode and tempo.':'Title, composer and tempo can be empty strings/null.'} Always give "key_fifths" and "time" in effect at the start of your measures: the key signature printed at the start of the first system you transcribe, and the time signature (if none is printed on this page, give the one the music clearly fits).
+Part names: use the labels printed on the score. If a staff isn't labeled here, use the name it has elsewhere in a typical score of this layout (e.g. "Soprano","Alto","Tenor","Bass"). List the parts top to bottom.
+Measure numbers: "n" is the measure's number in the whole piece. Use the printed measure numbers (often small numbers above the first measure of a system) and count on from them. If no measure numbers are printed anywhere you can see, number the first measure of the page as 1 and set "numbered" to false.
 
 Reply with ONLY this JSON:
-{"title":string,"composer":string,"parts":[part names top to bottom, e.g. "Soprano","Alto","Tenor","Bass"],"key_fifths":int (sharps positive, flats negative),"mode":"major"|"minor","time":"4/4","tempo_bpm":number|null,
+{"title":string,"composer":string,"parts":[part names top to bottom],"key_fifths":int (sharps positive, flats negative),"mode":"major"|"minor","time":"4/4","tempo_bpm":number|null,"numbered":true|false,
  "measures":[{"n":measure number,"key_fifths":int only if the key signature changes here,"time":"3/4" only if it changes here,
    "notes":{"Soprano":[["G4",1,0,"Glo-"],["A4",0.5,0,"ri-"],["r",1],["B4",2,1,"a"]],...},
    "marks":[{"part":"all" or a part name,"type":"dynamic"|"crescendo"|"decrescendo"|"tempo"|"articulation"|"breath"|"other","text":"mf","beat":1,"to_measure":n for hairpins}]}]}
@@ -1408,29 +1425,65 @@ Rules:
 - A fourth item is the lyric syllable sung on that note (first verse only), with a hyphen when the word continues ("Glo-","ri-","a"). Leave it out for rests, tied continuations and melisma notes that start no new syllable. If a part has no words, leave it out everywhere.
 - Two parts on one staff (e.g. soprano + alto): stems up = upper part, stems down = lower part. Divisi chords: give the top note.
 - Each part's beats in a measure should add up to the time signature (except a pickup measure). If a part is silent for a measure, give a whole-measure rest.
-- Number measures continuing from the previous page, using printed measure numbers when visible.
 - Include every dynamic (pp, p, mp, mf, f, ff, sfz, fp), hairpin, cresc./dim., tempo word (rit., a tempo, accel.), fermata, accent, staccato and breath mark.`}
+/* Runs jobs a few at a time, retrying when Claude is busy or the rate limit is hit. */
+async function runPool(jobs,limit,onDone){
+  const out=new Array(jobs.length);let next=0;
+  const worker=async()=>{while(next<jobs.length){const i=next++;
+    for(let tries=0;;tries++){try{out[i]={ok:await jobs[i]()};break}
+      catch(e){if(e&&['rate_limited','overloaded'].includes(e.code)&&tries<4){await sleep(4000*2**tries);continue}out[i]={err:e};break}}
+    onDone&&onDone()}};
+  await Promise.all(Array.from({length:Math.min(limit,jobs.length)},worker));return out;
+}
+/* Adds one section's result to the piece, lining up part names and measure numbers with what came before. */
+function mergeRead(acc,res,first){
+  if(first||!acc.parts){if(res.title)acc.title=res.title;if(res.composer)acc.composer=res.composer;if(res.mode)acc.mode=res.mode;if(+res.tempo_bpm)acc.tempo=+res.tempo_bpm}
+  const names=Array.isArray(res.parts)?res.parts.map(String):[];
+  if(!acc.parts&&names.length){acc.parts=names;acc.keyFifths=Number.isFinite(+res.key_fifths)?+res.key_fifths:0;acc.time=res.time||'4/4';acc.curF=acc.keyFifths;acc.curT=acc.time}
+  if(!acc.parts)return;
+  const ms=(res.measures||[]).filter(m=>m&&Number.isFinite(+m.n));if(!ms.length)return;
+  // Part names: match by name, else by position on the page.
+  const map=k=>{const i=names.findIndex(x=>x.toLowerCase()===String(k).toLowerCase());const hit=acc.parts.find(p=>p.toLowerCase()===String(k).toLowerCase());return hit||(i>=0&&acc.parts[i])||findPartKey(Object.fromEntries(acc.parts.map(p=>[p,1])),String(k))||null};
+  for(const m of ms){if(m.notes&&typeof m.notes==='object'){const nn={};for(const [k,v] of Object.entries(m.notes)){const p=map(k);if(p&&!nn[p])nn[p]=v}m.notes=nn}
+    for(const mk of m.marks||[])if(mk&&mk.part&&String(mk.part).toLowerCase()!=='all')mk.part=map(mk.part)||'all'}
+  // Measure numbers: continue from the last section when this one restarted or overlapped.
+  const lastN=acc.measures.reduce((a,m)=>Math.max(a,+m.n),0),firstN=Math.min(...ms.map(m=>+m.n));
+  if(acc.measures.length&&firstN!==lastN+1&&(res.numbered===false||firstN<=lastN)){const d=lastN+1-firstN;for(const m of ms){m.n=+m.n+d;for(const mk of m.marks||[])if(mk&&mk.to_measure!=null)mk.to_measure=+mk.to_measure+d}}
+  ms.sort((a,b)=>a.n-b.n);
+  // Key and time carried in from the section's start.
+  const f0=+res.key_fifths;if(acc.measures.length&&Number.isFinite(f0)&&f0!==acc.curF&&ms[0].key_fifths==null)ms[0].key_fifths=f0;
+  if(acc.measures.length&&res.time&&/\d+\/\d+/.test(res.time)&&res.time!==acc.curT&&!ms[0].time)ms[0].time=res.time;
+  for(const m of ms){if(acc.measures.some(x=>+x.n===+m.n))continue;acc.measures.push(m);if(m.key_fifths!=null)acc.curF=+m.key_fifths;if(m.time)acc.curT=m.time}
+}
 async function readSheet(file){
   const note=addMsg('note','Reading “'+esc(file.name)+'”…');
   if(!SAMPLE){note.textContent='Reading sheet music needs the AI coach, which isn’t available in this view.';return}
   if(!LIM?.images){note.textContent='Sending images to Claude isn’t available in this view, so I can’t read sheet music here.';return}
   try{
+    const t0=Date.now();const readTier=SAMPLE.server?'read':'complex';
     const {canvases,total}=await fileToCanvases(file);
-    const acc={parts:null,title:'',composer:'',keyFifths:0,mode:'major',time:'4/4',tempo:null,measures:[],curF:0,curT:'4/4',pages:[],source:'upload'};let lastN=0;
-    for(let k=0;k<canvases.length;k++){
-      note.textContent='Reading page '+(k+1)+' of '+canvases.length+'… (about a minute per page)';
-      const c=canvases[k];const t=document.createElement('canvas');t.height=96;t.width=Math.round(c.width*96/c.height);t.getContext('2d').drawImage(c,0,0,t.width,t.height);acc.pages.push(t.toDataURL('image/jpeg',0.6));
-      const imgs=(LIM.images.maxCount>=3)?[await toBlob(c),await toBlob(cropC(c,0,0.56)),await toBlob(cropC(c,0.44,1))]:[await toBlob(c)];
-      let res;try{res=await SAMPLE.json(readPrompt(k,canvases.length,acc,lastN),{images:imgs,modelTier:'complex'})}catch(e){if(e&&['not_granted','sampling_disabled','rate_limited','session_expired'].includes(e.code))throw e;addMsg('note','Page '+(k+1)+' couldn’t be read ('+esc(errCopy(e))+'). Skipping it.');continue}
-      if(!res||typeof res!=='object')continue;
-      if(k===0||!acc.parts){acc.title=res.title||file.name.replace(/\.[^.]+$/,'');acc.composer=res.composer||'';acc.keyFifths=Number.isFinite(+res.key_fifths)?+res.key_fifths:0;acc.mode=res.mode;acc.time=res.time||'4/4';acc.tempo=+res.tempo_bpm||null;acc.curF=acc.keyFifths;acc.curT=acc.time}
-      if(!acc.parts&&Array.isArray(res.parts)&&res.parts.length)acc.parts=res.parts.map(String);
-      for(const m of res.measures||[]){if(+m.n>lastN||!acc.measures.some(x=>+x.n===+m.n)){acc.measures.push(m);if(m.key_fifths!=null)acc.curF=+m.key_fifths;if(m.time)acc.curT=m.time;lastN=Math.max(lastN,+m.n||0)}}
-    }
+    const acc={parts:null,title:'',composer:'',keyFifths:0,mode:'major',time:'4/4',tempo:null,measures:[],curF:0,curT:'4/4',pages:[],source:'upload'};
+    // Each page is split at the gap between two systems and both halves are read at the same time;
+    // all pages are read at once too, instead of one after another.
+    const jobs=[],labels=[];const n=canvases.length;
+    for(let k=0;k<n;k++){const c=canvases[k];
+      const t=document.createElement('canvas');t.height=96;t.width=Math.round(c.width*96/c.height);t.getContext('2d').drawImage(c,0,0,t.width,t.height);acc.pages.push(t.toDataURL('image/jpeg',0.6));
+      const full=await toBlob(c);const cut=LIM.images.maxCount>=2?systemGap(c):null;
+      if(cut){const top=await toBlob(cropC(c,0,cut)),bot=await toBlob(cropC(c,cut,1));
+        jobs.push(()=>SAMPLE.json(readPrompt(k,n,'top'),{images:[full,top],modelTier:readTier}),()=>SAMPLE.json(readPrompt(k,n,'bottom'),{images:[full,bot],modelTier:readTier}));labels.push(k,k)}
+      else{const imgs=LIM.images.maxCount>=3?[full,await toBlob(cropC(c,0,0.56)),await toBlob(cropC(c,0.44,1))]:[full];
+        jobs.push(()=>SAMPLE.json(readPrompt(k,n,'page'),{images:imgs,modelTier:readTier}));labels.push(k)}}
+    let done=0;const show=()=>{note.textContent='Reading '+(n>1?n+' pages':'your page')+' at once… '+done+' of '+jobs.length+' parts done'};show();
+    const results=await runPool(jobs,4,()=>{done++;show()});
+    const fatal=results.find(r=>r.err&&['not_granted','sampling_disabled','rate_limited','session_expired','no_credit','server_key','bad_model'].includes(r.err.code));
+    if(fatal&&!results.some(r=>r.ok))throw fatal.err;
+    const bad=new Set();results.forEach((r,i)=>{if(r.ok&&typeof r.ok==='object')mergeRead(acc,r.ok,i===0);else bad.add(labels[i])});
+    if(bad.size)addMsg('note','Part of page '+[...bad].map(k=>k+1).join(', ')+' couldn’t be read'+(results.find(r=>r.err)?' ('+esc(errCopy(results.find(r=>r.err).err))+')':'')+'. Try that page again or check those measures.');
     if(!acc.parts||!acc.measures.length)throw {code:'invalid_json'};
+    if(!acc.title)acc.title=file.name.replace(/\.[^.]+$/,'');
     S.score=buildScore(acc);S.raw=acc;S.part=S.score.parts[0];S.grade=null;S.lastGrade=null;$('#reportCard').innerHTML='';renderPiece();renderCoachStaff();musicDot();refreshPianoMusic();
     const m0=S.score.measures[0];
-    note.innerHTML='Read <b>'+esc(S.score.title)+'</b>: '+esc(keyName(m0.key.f,m0.key.mode))+', '+esc(m0.time)+', '+S.score.measures.length+' measures, parts '+S.score.parts.map(esc).join(', ')+(total>canvases.length?' (first '+canvases.length+' of '+total+' pages)':'')+'. Check the notes in the Music panel; AI reading can make mistakes.';
+    note.innerHTML='Read <b>'+esc(S.score.title)+'</b> in '+Math.round((Date.now()-t0)/1000)+' seconds: '+esc(keyName(m0.key.f,m0.key.mode))+', '+esc(m0.time)+', '+S.score.measures.length+' measures, parts '+S.score.parts.map(esc).join(', ')+(total>canvases.length?' (first '+canvases.length+' of '+total+' pages)':'')+'. Check the notes in the Music panel; AI reading can make mistakes.';
     S.pending.push('[The student attached sheet music "'+file.name+'" and the app read it: '+S.score.title+'.]');coachSave();
   }catch(e){note.textContent=e&&e.code?errCopy(e):('Couldn’t read that file. '+(e&&e.message?e.message:''))}
 }
