@@ -8,8 +8,11 @@
 // Cloudflare dashboard's code editor (see README.md).
 
 const MODEL = "claude-opus-5-5";
-// The app asks for "quick" (Hey Voca), default (chat) or "complex" (reading sheet music).
-const EFFORT = { quick: "low", default: "medium", complex: "high" };
+// The app asks for "quick" (Hey Voca), default (chat) or "read" (reading sheet music).
+const EFFORT = { quick: "low", default: "medium", complex: "high", read: "medium" };
+// Tiers that use fast mode (same model, about 2.5x faster output, at twice the price per token).
+// Remove "read" here to make sheet music reading cheaper but slower.
+const FAST_TIERS = ["read"];
 // Sites allowed to use this server. Override with the ALLOWED_ORIGINS variable (comma-separated).
 const DEFAULT_ORIGINS = "https://sionamehta.github.io";
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
@@ -72,7 +75,7 @@ export default {
     const tools = validTools(body.tools);
     if (!Array.isArray(body.messages) || !body.messages.length || !tools) return json({ error: "bad_request" }, 400, headers);
 
-    const call = (extras) =>
+    const call = (extras, fast) =>
       fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: {
@@ -84,6 +87,7 @@ export default {
         body: JSON.stringify({
           model: MODEL,
           max_tokens: 16000,
+          ...(fast ? { speed: "fast" } : {}),
           messages: body.messages,
           ...(tools.length ? { tools } : {}),
           // If a safety classifier declines, retry on Anthropic's recommended fallback model.
@@ -93,7 +97,13 @@ export default {
 
     let response;
     try {
-      response = await call(true);
+      const fast = FAST_TIERS.includes(body.tier);
+      response = await call(true, fast);
+      // Fast mode has its own rate limit; if it's refused or busy, use normal speed.
+      if (fast && (response.status === 429 || response.status === 529 || response.status === 400)) {
+        const err = response.status === 400 ? await readError(response.clone()) : null;
+        if (!err || /speed|fast/i.test(err.message)) response = await call(true, false);
+      }
       // If the API rejects one of the newer settings (effort, fallbacks), try once more without them.
       if (response.status === 400) {
         const err = await readError(response.clone());

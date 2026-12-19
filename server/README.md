@@ -37,6 +37,6 @@ If you prefer the terminal, in this folder run `npm install`, `npx wrangler logi
 ## Good to know
 
 - Only the sites in `DEFAULT_ORIGINS` (in `worker.js`) or the `ALLOWED_ORIGINS` variable can use the server, so other people can't spend your credit.
-- The model is set in `worker.js` (`MODEL`), along with how hard it thinks for quick answers, chat and reading sheet music (`EFFORT`).
+- The model is set in `worker.js` (`MODEL`), along with how hard it thinks for quick answers, chat and reading sheet music (`EFFORT`). Reading sheet music uses fast mode (`FAST_TIERS`), which answers about 2.5 times faster but costs twice as much per page. Take `"read"` out of `FAST_TIERS` to turn it off.
 - Set a monthly spending limit in the Claude Console so a busy week can't surprise you.
 - The browser still runs the app's tools (playing notes, writing solfège). The server only talks to Claude.
